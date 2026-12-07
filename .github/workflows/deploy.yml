@@ -80,7 +80,8 @@ jobs:
 
           echo "1. Application and database connectivity"
           curl -fsS "$BASE/health"; echo
-          curl -fsS "$BASE/" | grep -q "<title>Fullstack App</title>"
+          curl -fsS "$BASE/" -o index.html
+          grep -q "<title>Fullstack App</title>" index.html
           echo "Web interface is available"
           curl -fsS "$BASE/api/items" > api-items.json
           echo "API response: $(cat api-items.json)"
