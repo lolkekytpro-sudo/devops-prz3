@@ -6,7 +6,8 @@ on:
   workflow_dispatch:
 
 env:
-  COMPOSE_PROJECT_NAME: fullstack
+  # То же имя проекта, что у стека Практики №2: CI обновляет его, а не создаёт второй
+  COMPOSE_PROJECT_NAME: prz2-docker-compose
 
 jobs:
   deploy-and-test:
