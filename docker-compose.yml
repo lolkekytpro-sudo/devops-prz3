@@ -1,0 +1,62 @@
+# docker-compose.yml
+# Поле version не указываем: в Compose v2 оно устарело и игнорируется
+services:
+  app:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    # Версионированный тег вместо latest — понятно, какая сборка запущена
+    image: app-backend:1.0.0
+    container_name: app
+    ports:
+      - "${APP_PORT:-8080}:8080"   # наружу публикуем только порт приложения
+    environment:
+      HTTP_PORT: "8080"
+      STATIC_DIR: /app/static
+      DB_HOST: db             # имя сервиса — его резолвит встроенный DNS Docker
+      DB_PORT: "5432"
+      # Секреты берутся из .env (он в .gitignore), в YAML их нет
+      DB_USER: ${DB_USER:-app}
+      DB_PASSWORD: ${DB_PASSWORD:-secret}
+      DB_NAME: ${DB_NAME:-appdb}
+    # Фронтенд монтируем read-only: контейнер не сможет его изменить
+    volumes:
+      - ./frontend:/app/static:ro
+    depends_on:
+      db:
+        # depends_on без условия ждёт только старта контейнера, а не готовности БД;
+        # service_healthy ждёт успешного pg_isready
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - app_net
+
+  db:
+    image: postgres:16-alpine   # фиксированная версия, не latest
+    container_name: app-db
+    environment:
+      POSTGRES_USER: ${DB_USER:-app}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-secret}
+      POSTGRES_DB: ${DB_NAME:-appdb}
+    # ports нет: БД доступна только из внутренней сети app_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-app} -d ${DB_NAME:-appdb}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    volumes:
+      - db_data:/var/lib/postgresql/data              # именованный том: данные переживают пересоздание контейнера
+      - ./init:/docker-entrypoint-initdb.d:ro         # SQL-скрипты первого запуска
+    restart: unless-stopped
+    networks:
+      - app_net
+
+volumes:
+  db_data:
+
+networks:
+  app_net:
+    # Фиксированное имя сети, чтобы к ней могли подключаться другие compose-проекты
+    name: app_net
+    driver: bridge

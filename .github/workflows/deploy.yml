@@ -1,0 +1,136 @@
+name: Full Stack Application Deployment Test
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  COMPOSE_PROJECT_NAME: fullstack
+
+jobs:
+  deploy-and-test:
+    runs-on: self-hosted
+
+    # Секреты передаются через env, а не подставляются прямо в скрипт
+    env:
+      DB_USER: ${{ secrets.DB_USER }}
+      DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+      DB_NAME: ${{ secrets.DB_NAME }}
+      APP_PORT: ${{ secrets.APP_PORT }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Detect docker-compose command
+        run: |
+          if command -v docker-compose >/dev/null 2>&1; then
+            echo "DC=docker-compose" >> "$GITHUB_ENV"
+          else
+            echo "DC=docker compose" >> "$GITHUB_ENV"
+          fi
+
+      - name: Create .env file from secrets
+        run: |
+          cat > .env <<EOF
+          DB_USER=${DB_USER}
+          DB_PASSWORD=${DB_PASSWORD}
+          DB_NAME=${DB_NAME}
+          APP_PORT=${APP_PORT}
+          COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME}
+          EOF
+          # Копия .env без значений — для артефакта
+          sed 's/=.*/=***/' .env > env.masked
+          echo ".env created:"
+          cat env.masked
+
+      - name: Deploy with Docker Compose
+        run: |
+          $DC up -d --build
+          echo "Waiting for application..."
+          for i in $(seq 1 30); do
+            if curl -fs "http://localhost:${APP_PORT}/health" >/dev/null; then
+              echo "Application is up"
+              break
+            fi
+            sleep 2
+          done
+          $DC ps
+
+      - name: Verify containers are running
+        run: |
+          RUNNING=$(docker ps -q \
+            --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
+            --filter "status=running" | wc -l)
+          EXPECTED=$($DC config --services | wc -l)
+          echo "Running: ${RUNNING} / Expected: ${EXPECTED}"
+          if [ "$RUNNING" -ne "$EXPECTED" ]; then
+            echo "Some containers failed to start"
+            $DC logs
+            exit 1
+          fi
+          echo "All containers are running"
+
+      - name: Run application tests
+        run: |
+          set -euo pipefail
+          BASE="http://localhost:${APP_PORT}"
+
+          echo "1. Application and database connectivity"
+          curl -fsS "$BASE/health"; echo
+          curl -fsS "$BASE/" | grep -q "<title>Fullstack App</title>"
+          echo "Web interface is available"
+          curl -fsS "$BASE/api/items" > api-items.json
+          echo "API response: $(cat api-items.json)"
+
+          echo "2. Data consistency: database vs web"
+          DB_COUNT=$($DC exec -T db psql -U "$DB_USER" -d "$DB_NAME" -tAc "SELECT COUNT(*) FROM items;" | tr -d '[:space:]')
+          WEB_COUNT=$(curl -fsS "$BASE/api/items/count" | tr -d '[:space:]')
+          echo "Database count: $DB_COUNT"
+          echo "Web API count:  $WEB_COUNT"
+          [ "$DB_COUNT" = "$WEB_COUNT" ] || { echo "Count mismatch"; exit 1; }
+
+          DB_NAMES=$($DC exec -T db psql -U "$DB_USER" -d "$DB_NAME" -tAc "SELECT name FROM items ORDER BY id;")
+          WEB_NAMES=$(grep -o '"name":"[^"]*"' api-items.json | sed 's/^"name":"//; s/"$//')
+          echo "Database rows:"; echo "$DB_NAMES"
+          echo "Web rows:";      echo "$WEB_NAMES"
+          [ "$DB_NAMES" = "$WEB_NAMES" ] || { echo "Data mismatch"; exit 1; }
+          echo "Data consistency test passed"
+
+          cat > test-report.md <<EOF
+          # Deployment Test Report
+          - Date: $(date)
+          - Commit: ${GITHUB_SHA}
+          - Runner: ${RUNNER_NAME}
+          - Containers: Running
+          - Application /health: OK
+          - Database records: ${DB_COUNT}
+          - Web API records: ${WEB_COUNT}
+          - Data consistency: Passed
+          EOF
+
+      - name: Collect Docker logs
+        if: always()
+        run: |
+          $DC logs --no-color > deployment-logs.txt 2>&1 || true
+          docker images > docker-images.txt
+          docker ps -a > docker-ps.txt
+
+      - name: Upload deployment artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-artifacts-${{ github.run_id }}
+          path: |
+            env.masked
+            test-report.md
+            api-items.json
+            deployment-logs.txt
+            docker-images.txt
+            docker-ps.txt
+          retention-days: 30
+
+      - name: Remove .env with secrets
+        if: always()
+        run: rm -f .env
